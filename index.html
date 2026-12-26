@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark">
+  <title>sean TrackStat — Roblox Live Farm &amp; Drop Tracker</title>
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app">
+    <aside id="sidebar" class="sidebar">
+      <div class="brand">
+        <div class="brand-logo">S</div>
+        <div>
+          <div class="brand-name">sean TrackStat <span class="ver">v3</span></div>
+          <div class="brand-sub" data-i18n="brand.sub">Live 1s • Online / Disconnect</div>
+        </div>
+        <button id="closeSidebar" class="icon-btn mobile-only" type="button" aria-label="Close">✕</button>
+      </div>
+
+      <nav class="nav">
+        <div class="nav-section" data-i18n="nav.tracking">Luồng theo dõi</div>
+        <button class="nav-btn active" type="button" data-view="overview">
+          <span data-i18n="nav.overview">Tổng quan</span>
+          <span id="badgeAll" class="badge">0</span>
+        </button>
+        <button class="nav-btn" type="button" data-view="bloxfruits">
+          <span data-i18n="nav.bloxfruits">Blox Fruits</span>
+          <span id="badgeBF" class="badge cyan">0</span>
+        </button>
+        <button class="nav-btn" type="button" data-view="ps99">
+          <span data-i18n="nav.ps99">Pet Simulator 99</span>
+          <span id="badgePS99" class="badge amber">0</span>
+        </button>
+
+        <div class="nav-section" data-i18n="nav.integration">Tích hợp &amp; Script</div>
+        <button class="nav-btn" type="button" data-view="guide">
+          <span data-i18n="nav.guide">Cách gắn &amp; Lua</span>
+          <span class="tag">v3</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-foot">
+        <div class="status-row">
+          <span data-i18n="conn.ws">WebSocket</span>
+          <span id="wsStatus" class="mono status-warn">…</span>
+        </div>
+        <div class="row-gap">
+          <select id="language" aria-label="Language">
+            <option value="vi">Tiếng Việt</option>
+            <option value="en">English</option>
+          </select>
+          <button id="openCfg" class="btn btn-cyan" type="button" data-i18n="btn.settings">Cấu hình</button>
+        </div>
+        <button id="toggleDebug" class="btn btn-ghost" type="button" data-i18n="btn.debug">Chế độ chẩn đoán</button>
+      </div>
+    </aside>
+
+    <div class="main">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="openSidebar" class="icon-btn mobile-only" type="button" aria-label="Menu">☰</button>
+          <div>
+            <h1 id="pageTitle">Tổng quan hệ thống</h1>
+            <p class="sub" data-i18n="top.subtitle">Moving average 60s • Không quét kho đồ • Chống trùng sự kiện</p>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <span id="discAlertBadge" class="alert-badge hidden">
+            <span class="dot"></span>
+            <span id="discCountText">0 Disconnect</span>
+          </span>
+          <span id="debugBadge" class="tag hidden">DEBUG</span>
+        </div>
+      </header>
+
+      <main class="content">
+        <section id="viewDashboard">
+          <div class="grid-4">
+            <div class="card">
+              <div class="kpi-label" data-i18n="kpi.online">Tài khoản Online</div>
+              <div id="kpiOnline" class="kpi-value green">0</div>
+              <div class="kpi-sub" data-i18n="kpi.onlineSub">Không dùng trạng thái AFK</div>
+            </div>
+            <div class="card">
+              <div class="kpi-label" data-i18n="kpi.disc">Tài khoản Disconnect</div>
+              <div id="kpiDisc" class="kpi-value rose">0</div>
+              <div class="kpi-sub" data-i18n="kpi.discSub">Tự động báo Discord khi rớt</div>
+            </div>
+            <div id="kpiRate1Card" class="card">
+              <div class="kpi-label" data-i18n="kpi.rate1">Beli / giờ (BF)</div>
+              <div id="kpiRate1" class="kpi-value cyan">0</div>
+              <div class="kpi-sub" data-i18n="kpi.rateSub">Trung bình trượt 60s</div>
+            </div>
+            <div id="kpiRate2Card" class="card">
+              <div class="kpi-label" data-i18n="kpi.rate2">Gems / giờ (PS99)</div>
+              <div id="kpiRate2" class="kpi-value amber">0</div>
+              <div class="kpi-sub" data-i18n="kpi.rateSub">Trung bình trượt 60s</div>
+            </div>
+          </div>
+
+          <div class="grid-3">
+            <div class="card span-2">
+              <div class="card-head">
+                <h2 data-i18n="chart.title">Biểu đồ tốc độ farm (1 giờ gần nhất)</h2>
+                <div class="legend">
+                  <span><i class="swatch cyan"></i><span data-i18n="chart.beli">Beli/h</span></span>
+                  <span><i class="swatch amber"></i><span data-i18n="chart.gems">Gems/h</span></span>
+                </div>
+              </div>
+              <div class="chart-wrap">
+                <canvas id="farmChart" aria-label="Farm rate chart"></canvas>
+              </div>
+            </div>
+
+            <div class="card feed-card">
+              <div class="card-head">
+                <h2 data-i18n="feed.title">Drop &amp; Disconnect Log</h2>
+                <span id="dropCount" class="mono muted">0</span>
+              </div>
+              <div id="eventFeed" class="feed">
+                <div class="empty" data-i18n="feed.empty">Chưa có sự kiện mới.</div>
+              </div>
+            </div>
+          </div>
+
+          <section id="debugPanel" class="card debug hidden">
+            <div class="card-head">
+              <h2 data-i18n="debug.title">Chế độ chẩn đoán (DEBUG)</h2>
+              <button id="closeDebug" class="btn btn-ghost" type="button" data-i18n="modal.close">Đóng</button>
+            </div>
+            <div id="debugOff" class="muted" data-i18n="debug.offHint">Bật để xem chẩn đoán.</div>
+            <div id="debugGrid" class="debug-grid"></div>
+          </section>
+
+          <div class="card table-card">
+            <div class="table-tools">
+              <input id="searchInput" type="text" data-i18n-placeholder="filter.searchPh" placeholder="Tìm tên acc / JobId...">
+              <select id="statusFilter">
+                <option value="all" data-i18n="filter.all">Tất cả trạng thái</option>
+                <option value="online" data-i18n="filter.online">Chỉ Online</option>
+                <option value="disconnect" data-i18n="filter.disconnect">Chỉ Disconnect</option>
+              </select>
+              <select id="sortSelect">
+                <option value="rate" data-i18n="sort.rate">Sort: Farm/h (theo game)</option>
+                <option value="beli" data-i18n="sort.beli">Sort: Beli/h</option>
+                <option value="gems" data-i18n="sort.gems">Sort: Gems/h</option>
+                <option value="fps" data-i18n="sort.fps">Sort: FPS cao nhất</option>
+                <option value="ping" data-i18n="sort.ping">Sort: Ping thấp nhất</option>
+                <option value="lastSeen" data-i18n="sort.lastSeen">Sort: Vừa cập nhật</option>
+              </select>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th data-i18n="th.account">Tài khoản</th>
+                    <th data-i18n="th.game">Game</th>
+                    <th data-i18n="th.status">Trạng thái</th>
+                    <th class="ta-r" data-i18n="th.rate">Farm / giờ</th>
+                    <th class="ta-r" data-i18n="th.fpsPing">FPS / Ping</th>
+                    <th data-i18n="th.jobId">JobId</th>
+                    <th class="ta-r" data-i18n="th.lastSeen">Last Seen</th>
+                  </tr>
+                </thead>
+                <tbody id="accTableBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <section id="viewGuide" class="hidden">
+          <div class="card guide-card">
+            <h2 data-i18n="guide.title">Gắn script</h2>
+            <ol>
+              <li data-i18n="guide.step1">Mở Roblox (Delta hoặc executor có autoexec) — dùng lệnh Termux bên dưới.</li>
+              <li data-i18n="guide.step2">Bấm Cấu hình, nhập VIEW_KEY (URL tự điền khi mở web từ server).</li>
+              <li data-i18n="guide.step3">Chạy 1 lệnh Termux: nó tự tải loader đã gắn sẵn server + key và đặt vào autoexec. Không cần dán script nữa.</li>
+            </ol>
+
+            <div id="connectBox" class="connect-box">
+              <h3 data-i18n="guide.termuxTitle">Lệnh Termux (đã gắn sẵn server + key)</h3>
+              <p class="muted" data-i18n="guide.termuxDesc">Dán 1 lần vào Termux, Enter. Xong là kết nối — mở game tự chạy, không phải dán script nữa.</p>
+              <pre id="termuxCmd" class="cmd-box">—</pre>
+              <div class="row-gap cmd-actions">
+                <button id="copyTermux" class="btn btn-cyan" type="button" data-i18n="guide.copyTermux">Copy lệnh Termux</button>
+                <button id="copyLua" class="btn" type="button" data-i18n="guide.copyLua">Copy loadstring</button>
+              </div>
+              <h3 data-i18n="guide.luaTitle">Hoặc 1 dòng cho executor (loadstring)</h3>
+              <pre id="luaCmd" class="cmd-box">—</pre>
+              <p id="cmdHint" class="note muted" data-i18n="guide.needCfg">Bấm Cấu hình → nhập VIEW_KEY để lấy lệnh.</p>
+            </div>
+
+            <h2 data-i18n="guide.gameTitle">Phân loại 2 game</h2>
+            <p><b class="cyan-text" data-i18n="guide.bf">Blox Fruits:</b> <span data-i18n="guide.bfd">Beli, Fragments, Level. Báo khi nhận trái Mythical mới.</span></p>
+            <p><b class="amber-text" data-i18n="guide.ps">Pet Simulator 99:</b> <span data-i18n="guide.psd">Gems. Báo khi nhận Huge, Titanic, Gargantuan mới.</span></p>
+
+            <p class="note" data-i18n="guide.note">Bản v3: không dùng CDN ngoài, có chế độ chẩn đoán DEBUG, chống trùng sự kiện và tự nối lại WebSocket.</p>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <div id="cfgModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 data-i18n="modal.title">Cấu hình kết nối Backend</h3>
+        <button id="closeCfg" class="icon-btn modal-close" type="button" aria-label="Close">✕</button>
+      </div>
+      <div class="field">
+        <label for="cfgWs" data-i18n="modal.ws">WebSocket URL (wss://)</label>
+        <input id="cfgWs" type="text" class="mono" placeholder="wss://your-backend.example.com/ws">
+      </div>
+      <div class="field">
+        <label for="cfgHttp" data-i18n="modal.http">HTTP API URL (https://)</label>
+        <input id="cfgHttp" type="text" class="mono" placeholder="https://your-backend.example.com">
+      </div>
+      <div class="field">
+        <label for="cfgKey" data-i18n="modal.key">API Key</label>
+        <input id="cfgKey" type="password" class="mono" placeholder="VIEW_KEY">
+      </div>
+      <div class="modal-actions">
+        <button id="testHook" class="btn" type="button" data-i18n="modal.test">Test Discord</button>
+        <button id="saveCfg" class="btn btn-cyan" type="button" data-i18n="modal.save">Lưu &amp; Kết nối</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toastHost"></div>
+
+  <script src="i18n.js"></script>
+  <script src="reconnect.js"></script>
+  <script src="chart.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
