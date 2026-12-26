@@ -4,9 +4,9 @@
  * sean TrackStat v3 — server
  * Node 18+ | express + ws + dotenv
  *
- * Vai trò: nhận heartbeat / drop từ loader Roblox, tổng hợp trạng thái acc,
- * đẩy realtime xuống dashboard (WebSocket), gửi thông báo Discord,
- * lưu snapshot, và cung cấp chế độ chẩn đoán DEBUG (không lộ secret).
+ * Nhận heartbeat / drop từ loader Roblox, tổng hợp trạng thái acc,
+ * đẩy realtime xuống dashboard (WebSocket), gửi Discord webhook,
+ * lưu snapshot và cung cấp DEBUG không lộ secret.
  */
 
 const fs = require('fs');
@@ -49,7 +49,8 @@ function envBool(name, def) {
 
 function loadConfig(overrides = {}) {
   const e = process.env;
-  const cfg = {
+
+  return {
     port: envNum('PORT', 3000),
     ingestKey: e.INGEST_KEY || '',
     viewKey: e.VIEW_KEY || '',
@@ -78,8 +79,8 @@ function loadConfig(overrides = {}) {
     webhookTimeoutMs: envNum('WEBHOOK_TIMEOUT_MS', 10000, 50),
     webhookMaxRetryAfterMs: envNum('WEBHOOK_MAX_RETRY_AFTER_MS', 60000, 100),
     rateLimitWindowMs: envNum('RATE_LIMIT_WINDOW_MS', 10000, 500),
-    ingestRateLimit: envNum('INGEST_RATE_LIMIT', 6000, 0), // 0 = tắt
-    apiRateLimit: envNum('API_RATE_LIMIT', 3000, 0), // 0 = tắt
+    ingestRateLimit: envNum('INGEST_RATE_LIMIT', 6000, 0),
+    apiRateLimit: envNum('API_RATE_LIMIT', 3000, 0),
     trustProxy: envBool('TRUST_PROXY', false),
     corsOrigin: e.CORS_ORIGIN || '',
     publicUrl: (e.PUBLIC_URL || '').replace(/\/+$/, ''),
@@ -89,14 +90,16 @@ function loadConfig(overrides = {}) {
     maxBodyBytes: envNum('MAX_BODY_BYTES', 16384, 512),
     ...overrides,
   };
-  return cfg;
 }
 
 function safeEqual(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string') return false;
+
   const A = Buffer.from(a, 'utf8');
   const B = Buffer.from(b, 'utf8');
+
   if (A.length === 0 || A.length !== B.length) return false;
+
   return crypto.timingSafeEqual(A, B);
 }
 
@@ -113,7 +116,9 @@ function clampFloat(v, min, max, def = 0) {
 }
 
 function sanitizeNumber(v) {
-  if (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > 1e15) return null;
+  if (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > 1e15) {
+    return null;
+  }
   return v;
 }
 
@@ -127,6 +132,7 @@ function sleep(ms) {
 
 function createTracker(overrides = {}) {
   const cfg = loadConfig(overrides);
+
   if (!cfg.ingestKey || !cfg.viewKey || cfg.ingestKey === cfg.viewKey) {
     throw new Error('Thiếu INGEST_KEY / VIEW_KEY (hoặc hai key trùng nhau)');
   }
@@ -153,6 +159,8 @@ function createTracker(overrides = {}) {
   let saveAgain = false;
   let wsPingTimer = null;
 
+  let wss;
+
   const diag = {
     rejections: Object.create(null),
     rejectionRecent: [],
@@ -170,8 +178,15 @@ function createTracker(overrides = {}) {
     heartbeats: 0,
     loaderVersions: Object.create(null),
     readStatus: {
-      bloxfruits: { beli: { ok: 0, fail: 0 }, fragments: { ok: 0, fail: 0 }, level: { ok: 0, fail: 0 } },
-      ps99: { gems: { ok: 0, fail: 0 }, events: { ok: 0, fail: 0 } },
+      bloxfruits: {
+        beli: { ok: 0, fail: 0 },
+        fragments: { ok: 0, fail: 0 },
+        level: { ok: 0, fail: 0 },
+      },
+      ps99: {
+        gems: { ok: 0, fail: 0 },
+        events: { ok: 0, fail: 0 },
+      },
     },
     spikeFiltered: 0,
     dropAccepted: 0,
@@ -182,9 +197,15 @@ function createTracker(overrides = {}) {
 
   function recordReject(reason, extra) {
     diag.rejections[reason] = (diag.rejections[reason] || 0) + 1;
+
     const item = { t: Date.now(), reason };
-    if (extra && extra.username) item.u = String(extra.username).slice(0, 40);
+
+    if (extra && extra.username) {
+      item.u = String(extra.username).slice(0, 40);
+    }
+
     diag.rejectionRecent.push(item);
+
     if (diag.rejectionRecent.length > 50) {
       diag.rejectionRecent.splice(0, diag.rejectionRecent.length - 50);
     }
@@ -196,9 +217,14 @@ function createTracker(overrides = {}) {
   }
 
   // ---------- snapshot ----------
+
   function serializeSnapshot() {
     const now = Date.now();
-    for (const [k, exp] of seen) if (exp <= now) seen.delete(k);
+
+    for (const [k, exp] of seen) {
+      if (exp <= now) seen.delete(k);
+    }
+
     return JSON.stringify({
       version: VERSION,
       savedAt: now,
@@ -214,6 +240,7 @@ function createTracker(overrides = {}) {
     try {
       const raw = fs.readFileSync(cfg.snapshotFile, 'utf8');
       const s = JSON.parse(raw);
+
       if (Array.isArray(s.accounts)) {
         for (const a of s.accounts) {
           if (a && typeof a.username === 'string' && GAMES.includes(a.game)) {
@@ -221,64 +248,88 @@ function createTracker(overrides = {}) {
           }
         }
       }
+
       if (Array.isArray(s.seen)) {
         for (const pair of s.seen) {
-          if (Array.isArray(pair) && typeof pair[0] === 'string' && Number.isFinite(Number(pair[1]))) {
+          if (
+            Array.isArray(pair) &&
+            typeof pair[0] === 'string' &&
+            Number.isFinite(Number(pair[1]))
+          ) {
             seen.set(pair[0], Number(pair[1]));
           }
         }
       }
+
       if (Array.isArray(s.queue)) {
         for (const item of s.queue) {
-          if (item && item.embed && queue.length < cfg.webhookQueueMax) queue.push(item);
+          if (item && item.embed && queue.length < cfg.webhookQueueMax) {
+            queue.push(item);
+          }
         }
       }
-      if (Array.isArray(s.history)) history = s.history.slice(-cfg.historyPoints);
+
+      if (Array.isArray(s.history)) {
+        history = s.history.slice(-cfg.historyPoints);
+      }
+
       if (Array.isArray(s.events)) {
         events = s.events.slice(0, MAX_EVENTS);
         eventSeq = events.reduce((m, e) => Math.max(m, Number(e.id) || 0), 0);
       }
+
       for (const a of accounts.values()) {
         const oldRead = a.read || {};
+
         for (const k of READ_KEYS[a.game] || []) {
           if (oldRead[k] === true) diag.readStatus[a.game][k].ok++;
           else if (oldRead[k] === false) diag.readStatus[a.game][k].fail++;
         }
+
         if (a.loaderVersion) {
-          diag.loaderVersions[a.loaderVersion] = (diag.loaderVersions[a.loaderVersion] || 0) + 1;
+          diag.loaderVersions[a.loaderVersion] =
+            (diag.loaderVersions[a.loaderVersion] || 0) + 1;
         }
       }
     } catch (e) {
-      if (e.code !== 'ENOENT') console.error('[snapshot] load failed:', e.code || e.message);
+      if (e.code !== 'ENOENT') {
+        console.error('[snapshot] load failed:', e.code || e.message);
+      }
     }
   }
 
   function scheduleSave(delay = cfg.snapshotDebounceMs) {
-    if (!cfg.saveSnapshot) return;
-    if (saveTimer) return;
+    if (!cfg.saveSnapshot || saveTimer) return;
+
     saveTimer = setTimeout(() => {
       saveTimer = null;
       writeSnapshotAsync();
     }, delay);
+
     if (saveTimer.unref) saveTimer.unref();
   }
 
   async function writeSnapshotAsync() {
     if (!cfg.saveSnapshot) return;
+
     if (saving) {
       saveAgain = true;
       return;
     }
+
     saving = true;
+
     try {
       const data = serializeSnapshot();
       const tmpFile = `${cfg.snapshotFile}.${process.pid}.${Date.now()}.tmp`;
+
       await fsp.writeFile(tmpFile, data);
       await fsp.rename(tmpFile, cfg.snapshotFile);
     } catch (e) {
       console.error('[snapshot] save failed:', e.code || e.message);
     } finally {
       saving = false;
+
       if (saveAgain) {
         saveAgain = false;
         scheduleSave();
@@ -288,8 +339,10 @@ function createTracker(overrides = {}) {
 
   function saveSnapshotSync() {
     if (!cfg.saveSnapshot) return;
+
     try {
       const tmpFile = `${cfg.snapshotFile}.${process.pid}.sync.tmp`;
+
       fs.writeFileSync(tmpFile, serializeSnapshot());
       fs.renameSync(tmpFile, cfg.snapshotFile);
     } catch (e) {
@@ -297,184 +350,307 @@ function createTracker(overrides = {}) {
     }
   }
 
+  // ---------- WebSocket broadcast ----------
+
+  function sendJson(ws, obj) {
+    if (ws.readyState !== 1) return;
+    if (ws.bufferedAmount > 1000000) return;
+
+    try {
+      ws.send(JSON.stringify({ ...obj, now: Date.now() }));
+    } catch {}
+  }
+
+  function broadcast(obj) {
+    if (!wss) return;
+
+    for (const ws of wss.clients) {
+      if (ws.authed) sendJson(ws, obj);
+    }
+  }
+
   // ---------- events ----------
+
   function pushEvent(ev) {
     const full = { id: ++eventSeq, ts: Date.now(), ...ev };
+
     events.unshift(full);
-    if (events.length > MAX_EVENTS) events.length = MAX_EVENTS;
+
+    if (events.length > MAX_EVENTS) {
+      events.length = MAX_EVENTS;
+    }
+
     broadcast({ type: 'event', event: full });
+
     return full;
   }
 
-  // ---------- farm rate (moving average 60s) ----------
+  // ---------- farm rate ----------
+
   function computeFarmRate(username, game, jobId, data, now) {
     let s = samples.get(username);
+
     if (!s || s.game !== game) {
       s = { game, jobId, first: now, last: {}, gains: [] };
-      for (const [k, v] of Object.entries(data)) s.last[k] = v;
+
+      for (const [k, v] of Object.entries(data)) {
+        s.last[k] = v;
+      }
+
       s.gains.push({ ts: now, gain: {} });
       samples.set(username, s);
+
       return Object.fromEntries(Object.keys(data).map((k) => [k, 0]));
     }
+
     if (s.jobId !== jobId) {
-      // Đổi server: bỏ baseline cũ, không tính phần tăng vọt thành farm
       s.jobId = jobId;
       s.last = {};
       s.gains = [];
       s.first = now;
-      for (const [k, v] of Object.entries(data)) s.last[k] = v;
+
+      for (const [k, v] of Object.entries(data)) {
+        s.last[k] = v;
+      }
+
       s.gains.push({ ts: now, gain: {} });
+
       return Object.fromEntries(Object.keys(data).map((k) => [k, 0]));
     }
+
     const gain = {};
+
     for (const [k, v] of Object.entries(data)) {
       const prev = s.last[k];
+
       if (prev === undefined) {
         s.last[k] = v;
         continue;
       }
+
       if (v > prev) {
         const delta = v - prev;
         const limit = Math.max(cfg.spikeAbsMin, Math.abs(prev) * cfg.spikeRatio);
+
         if (delta <= limit) gain[k] = delta;
         else diag.spikeFiltered++;
       }
+
       s.last[k] = v;
     }
+
     s.gains.push({ ts: now, gain });
     s.gains = s.gains.filter((g) => g.ts > now - cfg.rateWindowMs);
-    const span = Math.max(cfg.rateMinSpanMs, Math.min(cfg.rateWindowMs, now - s.first));
+
+    const span = Math.max(
+      cfg.rateMinSpanMs,
+      Math.min(cfg.rateWindowMs, now - s.first)
+    );
+
     const out = {};
+
     for (const k of Object.keys(data)) {
       const total = s.gains.reduce((t, g) => t + (g.gain[k] || 0), 0);
       out[k] = Math.round((total * 3600000) / span);
     }
+
     return out;
   }
 
-  // ---------- read status / loader version stats ----------
+  // ---------- read status ----------
+
   function applyReadStatus(acc, newRead) {
     if (!acc.game || !READ_KEYS[acc.game]) return;
+
     const old = acc.read || {};
+
     for (const k of READ_KEYS[acc.game]) {
       const o = old[k];
       const n = newRead[k];
+
       if (o === n) continue;
+
       const b = diag.readStatus[acc.game][k];
+
       if (o === true) b.ok = Math.max(0, b.ok - 1);
       else if (o === false) b.fail = Math.max(0, b.fail - 1);
+
       if (n === true) b.ok++;
       else if (n === false) b.fail++;
     }
+
     acc.read = newRead;
   }
 
   function removeAccountStats(acc) {
     if (!acc) return;
+
     const old = acc.read || {};
+
     for (const k of READ_KEYS[acc.game] || []) {
       const b = diag.readStatus[acc.game][k];
+
       if (old[k] === true) b.ok = Math.max(0, b.ok - 1);
       else if (old[k] === false) b.fail = Math.max(0, b.fail - 1);
     }
+
     if (acc.loaderVersion) {
-      diag.loaderVersions[acc.loaderVersion] = Math.max(0, (diag.loaderVersions[acc.loaderVersion] || 1) - 1);
+      diag.loaderVersions[acc.loaderVersion] =
+        Math.max(0, (diag.loaderVersions[acc.loaderVersion] || 1) - 1);
     }
+
     samples.delete(acc.username);
   }
 
   function applyLoaderVersion(oldVer, newVer) {
     if (oldVer === newVer) return;
-    if (oldVer) diag.loaderVersions[oldVer] = Math.max(0, (diag.loaderVersions[oldVer] || 1) - 1);
-    if (newVer) diag.loaderVersions[newVer] = (diag.loaderVersions[newVer] || 0) + 1;
+
+    if (oldVer) {
+      diag.loaderVersions[oldVer] =
+        Math.max(0, (diag.loaderVersions[oldVer] || 1) - 1);
+    }
+
+    if (newVer) {
+      diag.loaderVersions[newVer] =
+        (diag.loaderVersions[newVer] || 0) + 1;
+    }
   }
 
   // ---------- thumbnail ----------
+
   async function resolveThumbnail(image) {
     if (typeof image !== 'string' || !image) return undefined;
+
     let id = null;
-    const m = /^rbxassetid:\/\/(\d{1,20})/.exec(image) || /^(\d{1,20})$/.exec(image);
+
+    const m =
+      /^rbxassetid:\/\/(\d{1,20})/.exec(image) ||
+      /^(\d{1,20})$/.exec(image);
+
     if (m) id = m[1];
+
     if (!id) {
       if (/^https:\/\//i.test(image) && image.length <= 500) return image;
       return undefined;
     }
+
     const now = Date.now();
     const cached = thumbCache.get(id);
+
     if (cached && cached.exp > now) {
       diag.thumbnail.cached++;
       return cached.url;
     }
+
     try {
       const r = await fetch(
         `${cfg.thumbnailBaseUrl}/v1/assets?assetIds=${id}&size=150x150&format=Png`,
-        { signal: AbortSignal.timeout(cfg.thumbnailTimeoutMs), headers: { accept: 'application/json' } }
+        {
+          signal: AbortSignal.timeout(cfg.thumbnailTimeoutMs),
+          headers: { accept: 'application/json' },
+        }
       );
+
       if (!r.ok) {
         diag.thumbnail.failed++;
         return undefined;
       }
+
       const j = await r.json();
       const url = j && j.data && j.data[0] && j.data[0].imageUrl;
+
       if (typeof url === 'string' && /^https:\/\//i.test(url)) {
         diag.thumbnail.ok++;
-        thumbCache.set(id, { url, exp: now + cfg.thumbnailCacheTtlMs });
+
+        thumbCache.set(id, {
+          url,
+          exp: now + cfg.thumbnailCacheTtlMs,
+        });
+
         if (thumbCache.size > cfg.thumbnailCacheMax) {
           const oldest = thumbCache.keys().next().value;
           thumbCache.delete(oldest);
         }
+
         return url;
       }
+
       diag.thumbnail.failed++;
       return undefined;
     } catch (e) {
-      if (e && (e.name === 'TimeoutError' || e.name === 'AbortError')) diag.thumbnail.timeout++;
-      else diag.thumbnail.failed++;
+      if (e && (e.name === 'TimeoutError' || e.name === 'AbortError')) {
+        diag.thumbnail.timeout++;
+      } else {
+        diag.thumbnail.failed++;
+      }
+
       return undefined;
     }
   }
 
-  // ---------- Discord webhook queue ----------
+  // ---------- Discord webhook ----------
+
   function notify(embed) {
     if (!cfg.discordWebhook) return false;
+
     if (queue.length >= cfg.webhookQueueMax) {
       queue.shift();
       diag.webhookQueueDropped++;
       diag.webhooksFailed++;
     }
+
     queue.push({ embed, attempts: 0 });
+
     scheduleSave();
     drain();
+
     return true;
   }
 
   async function drain() {
     if (sending || !cfg.discordWebhook) return;
+
     sending = true;
+
     try {
       while (queue.length) {
         const item = queue[0];
         let wait = 0;
         let done = false;
+
         try {
           const r = await fetch(cfg.discordWebhook, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ embeds: [item.embed], allowed_mentions: { parse: [] } }),
+            body: JSON.stringify({
+              embeds: [item.embed],
+              allowed_mentions: { parse: [] },
+            }),
             signal: AbortSignal.timeout(cfg.webhookTimeoutMs),
           });
+
           if (r.status === 429) {
             item.attempts++;
             diag.webhookRetries++;
+
             let retryAfter = 5;
+
             try {
               const j = await r.json();
-              if (Number.isFinite(Number(j.retry_after))) retryAfter = Number(j.retry_after);
+
+              if (Number.isFinite(Number(j.retry_after))) {
+                retryAfter = Number(j.retry_after);
+              }
             } catch {}
-            wait = Math.min(cfg.webhookMaxRetryAfterMs, Math.max(100, retryAfter * 1000 + 250));
+
+            wait = Math.min(
+              cfg.webhookMaxRetryAfterMs,
+              Math.max(100, retryAfter * 1000 + 250)
+            );
           } else if (r.status >= 500) {
             item.attempts++;
             diag.webhookRetries++;
+
             wait = Math.min(30000, 1000 * 2 ** (item.attempts - 1));
           } else if (!r.ok) {
             console.error('[webhook] rejected with HTTP', r.status);
@@ -484,19 +660,26 @@ function createTracker(overrides = {}) {
             done = true;
             diag.webhooksSent++;
           }
-        } catch (e) {
+        } catch {
           item.attempts++;
           diag.webhookRetries++;
+
           wait = Math.min(30000, 1000 * 2 ** (item.attempts - 1));
         }
 
         if (done || item.attempts >= cfg.webhookMaxAttempts) {
           if (!done) diag.webhooksFailed++;
+
           queue.shift();
           scheduleSave();
-          if (queue.length) await sleep(cfg.webhookMinIntervalMs);
+
+          if (queue.length) {
+            await sleep(cfg.webhookMinIntervalMs);
+          }
+
           continue;
         }
+
         scheduleSave();
         await sleep(wait);
       }
@@ -507,44 +690,69 @@ function createTracker(overrides = {}) {
 
   function flushDisconnects() {
     flushTimer = null;
+
     const list = [...pendingDisconnect.values()].filter(
-      (a) => accounts.get(a.username) && accounts.get(a.username).status === 'disconnect'
+      (a) =>
+        accounts.get(a.username) &&
+        accounts.get(a.username).status === 'disconnect'
     );
+
     pendingDisconnect.clear();
+
     for (let i = 0; i < list.length; i += 50) {
       const chunk = list.slice(i, i + 50);
+
       notify({
         title: `⚠️ Disconnect: ${chunk.length} acc`,
         color: 0xf43f5e,
         description: chunk
-          .map((a) => `• \`${a.username}\` (${a.game === 'ps99' ? 'PS99' : 'Blox Fruits'})`)
+          .map(
+            (a) =>
+              `• \`${a.username}\` (${a.game === 'ps99' ? 'PS99' : 'Blox Fruits'})`
+          )
           .join('\n'),
         timestamp: new Date().toISOString(),
       });
     }
+
     scheduleSave();
   }
 
   function scheduleDisconnectFlush() {
     if (flushTimer) return;
+
     flushTimer = setTimeout(flushDisconnects, cfg.disconnectFlushMs);
   }
 
   // ---------- drop embed ----------
+
   function normalizeDrop(d) {
     const ps = d.game === 'ps99';
-    const str = (v, n) => (typeof v === 'string' ? v.slice(0, n) : '');
+
+    const str = (v, n) =>
+      typeof v === 'string' ? v.slice(0, n) : '';
+
     const numOrNull = (v) => {
       if (typeof v === 'number' && Number.isFinite(v)) return v;
-      if (typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v))) return Number(v);
+
+      if (
+        typeof v === 'string' &&
+        v.trim() !== '' &&
+        Number.isFinite(Number(v))
+      ) {
+        return Number(v);
+      }
+
       return null;
     };
+
     const out = {
       game: d.game,
       username: d.username,
       timestamp: numOrNull(d.timestamp),
       image: str(d.image, 500),
     };
+
     if (ps) {
       out.tier = str(d.tier, 30) || 'Pet';
       out.petName = str(d.petName, 120) || 'Unknown';
@@ -555,22 +763,39 @@ function createTracker(overrides = {}) {
     } else {
       out.fruitName = str(d.fruitName, 120) || 'Unknown';
     }
+
     return out;
   }
 
   async function buildDropEmbed(d, now) {
     const ps = d.game === 'ps99';
-    const num = (v) => (v === null || v === undefined ? 'N/A' : Number(v).toLocaleString('vi-VN'));
+
+    const num = (v) =>
+      v === null || v === undefined
+        ? 'N/A'
+        : Number(v).toLocaleString('vi-VN');
+
     const field = (name, value, inline = true) => ({
       name,
-      value: String(value === null || value === undefined || value === '' ? 'N/A' : value).slice(0, 200),
+      value: String(
+        value === null || value === undefined || value === ''
+          ? 'N/A'
+          : value
+      ).slice(0, 200),
       inline,
     });
+
     const url = await resolveThumbnail(d.image);
     const ts = d.timestamp ? d.timestamp * 1000 : now;
-    const time = new Date(ts).toLocaleString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' });
+
+    const time = new Date(ts).toLocaleString('vi-VN', {
+      timeZone: 'Asia/Ho_Chi_Minh',
+    });
+
     return {
-      title: ps ? `🎉 ${d.tier} - Pet Simulator 99` : '🍎 Trái Mythical - Blox Fruits',
+      title: ps
+        ? `🎉 ${d.tier} - Pet Simulator 99`
+        : '🍎 Trái Mythical - Blox Fruits',
       color: ps ? 0xf1c40f : 0x06b6d4,
       thumbnail: url ? { url } : undefined,
       fields: [
@@ -591,116 +816,202 @@ function createTracker(overrides = {}) {
   }
 
   // ---------- HTTP app ----------
+
   const app = express();
+
   app.disable('x-powered-by');
-  if (cfg.trustProxy) app.set('trust proxy', 1);
+
+  if (cfg.trustProxy) {
+    app.set('trust proxy', 1);
+  }
 
   app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Referrer-Policy', 'no-referrer');
+
     res.setHeader(
       'Content-Security-Policy',
       "default-src 'self'; img-src 'self' data: https:; connect-src 'self' ws: wss:; script-src 'self'; style-src 'self'; font-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
     );
+
     next();
   });
 
-  app.use(express.json({ limit: cfg.maxBodyBytes, strict: true }));
+  app.use(
+    express.json({
+      limit: cfg.maxBodyBytes,
+      strict: true,
+    })
+  );
 
-  // CORS: tắt mặc định (dashboard chạy cùng origin). Bật bằng CORS_ORIGIN.
+  // ---------- CORS ----------
+
   if (cfg.corsOrigin) {
     const allowed = cfg.corsOrigin
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
+
     app.use('/api', (req, res, next) => {
       const origin = req.get('origin');
+
       if (origin && (allowed.includes('*') || allowed.includes(origin))) {
-        res.setHeader('Access-Control-Allow-Origin', allowed.includes('*') ? '*' : origin);
+        res.setHeader(
+          'Access-Control-Allow-Origin',
+          allowed.includes('*') ? '*' : origin
+        );
+
         res.setHeader('Vary', 'Origin');
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-api-key');
-        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+        res.setHeader(
+          'Access-Control-Allow-Headers',
+          'Content-Type, x-api-key'
+        );
+        res.setHeader(
+          'Access-Control-Allow-Methods',
+          'GET, POST, DELETE, OPTIONS'
+        );
       }
-      if (req.method === 'OPTIONS') return res.sendStatus(204);
+
+      if (req.method === 'OPTIONS') {
+        return res.sendStatus(204);
+      }
+
       next();
     });
   }
 
-  // response-time tracking + request counter (mọi /api)
+  // ---------- request tracking ----------
+
   app.use('/api', (req, res, next) => {
     diag.requestCount++;
+
     const t0 = process.hrtime.bigint();
+
     res.on('finish', () => {
       const ms = Number(process.hrtime.bigint() - t0) / 1e6;
       const rt = diag.responseTime;
+
       rt.count++;
       rt.total += ms;
       rt.last = ms;
-      if (ms > rt.max) rt.max = ms;
+
+      if (ms > rt.max) {
+        rt.max = ms;
+      }
     });
+
     next();
   });
 
-  // rate limit
+  // ---------- rate limit ----------
+
   function makeLimiter(max, windowMs) {
     const buckets = new Map();
+
     const cleanup = setInterval(() => {
       const now = Date.now();
-      for (const [k, v] of buckets) if (now - v.t > windowMs * 6) buckets.delete(k);
+
+      for (const [k, v] of buckets) {
+        if (now - v.t > windowMs * 6) {
+          buckets.delete(k);
+        }
+      }
     }, 60000);
+
     if (cleanup.unref) cleanup.unref();
+
     timers.push(cleanup);
+
     return (req, res, next) => {
       if (!max) return next();
+
       const key = req.ip || 'unknown';
       const now = Date.now();
+
       let b = buckets.get(key);
+
       if (!b || now - b.t > windowMs) {
         b = { t: now, n: 0 };
         buckets.set(key, b);
       }
+
       b.n++;
+
       if (b.n > max) {
         diag.rateLimitHits++;
         recordReject('rate_limited');
-        res.setHeader('Retry-After', String(Math.ceil(windowMs / 1000)));
-        return res.status(429).json({ error: 'rate_limited' });
+
+        res.setHeader(
+          'Retry-After',
+          String(Math.ceil(windowMs / 1000))
+        );
+
+        return res.status(429).json({
+          error: 'rate_limited',
+        });
       }
+
       next();
     };
   }
 
-  const ingestLimiter = makeLimiter(cfg.ingestRateLimit, cfg.rateLimitWindowMs);
-  const apiLimiter = makeLimiter(cfg.apiRateLimit, cfg.rateLimitWindowMs);
+  const ingestLimiter = makeLimiter(
+    cfg.ingestRateLimit,
+    cfg.rateLimitWindowMs
+  );
+
+  const apiLimiter = makeLimiter(
+    cfg.apiRateLimit,
+    cfg.rateLimitWindowMs
+  );
 
   function apiPath(req) {
     const full = (req.originalUrl || req.url || '/').split('?')[0];
-    return full.startsWith('/api') ? full.slice(4) : full;
+
+    return full.startsWith('/api')
+      ? full.slice(4)
+      : full;
   }
 
   app.use('/api', (req, res, next) => {
-    if (INGEST_PATHS.has(apiPath(req))) return ingestLimiter(req, res, next);
+    if (INGEST_PATHS.has(apiPath(req))) {
+      return ingestLimiter(req, res, next);
+    }
+
     return apiLimiter(req, res, next);
   });
 
-  // health: công khai, không cần key (đo độ trễ + kiểm tra dịch vụ)
+  // ---------- health ----------
+
   app.get('/api/health', (req, res) => {
-    res.json({ ok: true, version: VERSION, loaderVersion: LOADER_VERSION, time: Date.now() });
+    res.json({
+      ok: true,
+      version: VERSION,
+      loaderVersion: LOADER_VERSION,
+      time: Date.now(),
+    });
   });
 
-  // auth: ingest/drop/hop dùng INGEST_KEY, còn lại dùng VIEW_KEY
+  // ---------- authentication ----------
+
   app.use('/api', (req, res, next) => {
     const key = req.get('x-api-key');
-    const expected = INGEST_PATHS.has(apiPath(req)) ? cfg.ingestKey : cfg.viewKey;
+
+    const expected = INGEST_PATHS.has(apiPath(req))
+      ? cfg.ingestKey
+      : cfg.viewKey;
+
     if (!safeEqual(key, expected)) {
       recordReject('unauthorized');
       return res.status(401).json({ error: 'unauthorized' });
     }
+
     next();
   });
 
-  // ---------- one-line connect (loader gắn sẵn server + key, lệnh Termux) ----------
+  // ---------- loader connection ----------
+
   const loaderToken = crypto
     .createHash('sha256')
     .update('sean-trackstat-loader:' + cfg.ingestKey)
@@ -713,32 +1024,56 @@ function createTracker(overrides = {}) {
 
   function publicBase(req) {
     if (cfg.publicUrl) return cfg.publicUrl;
-    const proto = String(req.get('x-forwarded-proto') || req.protocol || 'http').split(',')[0].trim() || 'http';
+
+    const proto = String(
+      req.get('x-forwarded-proto') || req.protocol || 'http'
+    )
+      .split(',')[0]
+      .trim() || 'http';
+
     const host = req.get('host') || 'localhost';
+
     return `${proto}://${host}`;
   }
 
   function renderLoader(base) {
-    const src = fs.readFileSync(path.join(__dirname, 'loader.lua'), 'utf8');
-    const safeBase = String(base).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-    const safeKey = String(cfg.ingestKey).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    const src = fs.readFileSync(
+      path.join(__dirname, 'loader.lua'),
+      'utf8'
+    );
+
+    const safeBase = String(base)
+      .replace(/\\/g, '\\\\')
+      .replace(/"/g, '\\"');
+
+    const safeKey = String(cfg.ingestKey)
+      .replace(/\\/g, '\\\\')
+      .replace(/"/g, '\\"');
+
     return src
-      .replace(/^local BASE_URL = .*$/m, `local BASE_URL = "${safeBase}"`)
-      .replace(/^local INGEST_KEY = .*$/m, `local INGEST_KEY = "${safeKey}"`);
+      .replace(
+        /^local BASE_URL = .*$/m,
+        `local BASE_URL = "${safeBase}"`
+      )
+      .replace(
+        /^local INGEST_KEY = .*$/m,
+        `local INGEST_KEY = "${safeKey}"`
+      );
   }
 
   function renderTermux(base) {
     const luaUrl = `${base}/loader.lua?t=${loaderToken}`;
+
     return [
       '#!/data/data/com.termux/files/usr/bin/bash',
-      '# sean TrackStat — cai loader tu dong (Termux). Chay 1 lan, sau do mo game la ket noi.',
+      '# sean TrackStat — cai loader tu dong (Termux).',
       'set -u',
       `LUA_URL="${luaUrl}"`,
       'OUT="/sdcard/sean-trackstat"',
       'FILE="sean_trackstat.lua"',
       'echo "sean TrackStat — dang cai loader..."',
       'if ! mkdir -p "$OUT" 2>/dev/null; then',
-      '  echo "Khong ghi duoc vao /sdcard. Chay \\"termux-setup-storage\\" (cho phep quyen), roi chay lai lenh nay."',
+      '  echo "Khong ghi duoc vao /sdcard. Chay termux-setup-storage roi chay lai."',
       '  exit 1',
       'fi',
       'if ! curl -fsSL "$LUA_URL" -o "$OUT/loader.lua"; then',
@@ -764,41 +1099,68 @@ function createTracker(overrides = {}) {
       'done',
       'echo ""',
       'if [ "$copied" -gt 0 ]; then',
-      '  echo "✅ DA KET NOI — da cai loader vao $copied thu muc autoexec."',
-      '  echo "   Mo Roblox → vao Blox Fruits hoac PS99 → script tu chay, acc tu gui len web."',
+      '  echo "Da cai loader vao $copied thu muc autoexec."',
       'else',
-      '  echo "⚠️ Khong thay thu muc autoexec cua executor."',
-      '  echo "   Loader da luu tai: $OUT/loader.lua"',
-      '  echo "   Dan 1 dong nay vao executor (hoac bo file loader.lua vao autoexec thu cong):"',
-      `  echo "   loadstring(game:HttpGet(\\"${luaUrl}\\"))()"`,
+      '  echo "Khong thay thu muc autoexec."',
+      '  echo "Loader da luu tai: $OUT/loader.lua"',
+      `  echo "loadstring(game:HttpGet(\\"${luaUrl}\\"))()"`,
       'fi',
       '',
     ].join('\n');
   }
 
-  // Public: loader đã gắn sẵn BASE_URL + INGEST_KEY (chỉ ai có token mới lấy được)
+  // ---------- public loader endpoints ----------
+
   app.get('/loader.lua', (req, res) => {
-    if (!loaderTokenOk(req.query.t) && !safeEqual(req.query.key, cfg.ingestKey)) {
-      return res.status(403).type('text/plain; charset=utf-8').send('-- forbidden');
+    if (
+      !loaderTokenOk(req.query.t) &&
+      !safeEqual(req.query.key, cfg.ingestKey)
+    ) {
+      return res
+        .status(403)
+        .type('text/plain; charset=utf-8')
+        .send('-- forbidden');
     }
-    res.setHeader('Cache-Control', 'no-store');
-    res.type('text/plain; charset=utf-8').send(renderLoader(publicBase(req)));
+
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+
+      return res
+        .type('text/plain; charset=utf-8')
+        .send(renderLoader(publicBase(req)));
+    } catch (e) {
+      console.error('[loader] failed:', e.code || e.message);
+
+      return res.status(500).type('text/plain; charset=utf-8')
+        .send('-- loader unavailable');
+    }
   });
 
-  // Public: script cài autoexec cho Termux
   app.get('/termux.sh', (req, res) => {
-    if (!loaderTokenOk(req.query.t) && !safeEqual(req.query.key, cfg.ingestKey)) {
-      return res.status(403).type('text/plain; charset=utf-8').send('echo forbidden');
+    if (
+      !loaderTokenOk(req.query.t) &&
+      !safeEqual(req.query.key, cfg.ingestKey)
+    ) {
+      return res
+        .status(403)
+        .type('text/plain; charset=utf-8')
+        .send('echo forbidden');
     }
+
     res.setHeader('Cache-Control', 'no-store');
-    res.type('text/plain; charset=utf-8').send(renderTermux(publicBase(req)));
+
+    return res
+      .type('text/plain; charset=utf-8')
+      .send(renderTermux(publicBase(req)));
   });
 
-  // Có VIEW_KEY mới thấy bộ lệnh kết nối (dashboard gọi khi mở tab Cách gắn)
+  // ---------- connect information ----------
+
   app.get('/api/connect', (req, res) => {
     const base = publicBase(req);
     const luaUrl = `${base}/loader.lua?t=${loaderToken}`;
     const termuxUrl = `${base}/termux.sh?t=${loaderToken}`;
+
     res.json({
       baseUrl: base,
       loaderUrl: luaUrl,
@@ -808,6 +1170,8 @@ function createTracker(overrides = {}) {
       autoexecFile: 'sean_trackstat.lua',
     });
   });
+
+  // ---------- snapshot response ----------
 
   function buildSnapshot() {
     return {
@@ -821,45 +1185,104 @@ function createTracker(overrides = {}) {
     };
   }
 
-  app.get('/api/state', (req, res) => res.json(buildSnapshot()));
+  // ---------- API: state ----------
 
-  app.get('/api/accounts', (req, res) => res.json([...accounts.values()]));
+  app.get('/api/state', (req, res) => {
+    res.json(buildSnapshot());
+  });
+
+  app.get('/api/accounts', (req, res) => {
+    res.json([...accounts.values()]);
+  });
+
+  // ---------- API: ingest ----------
 
   app.post('/api/ingest', (req, res) => {
     const body = req.body;
     const now = Date.now();
-    if (!isPlainObject(body)) return bad(res, 400, 'invalid_body');
-    const username = typeof body.username === 'string' ? body.username : '';
-    if (!username) return bad(res, 400, 'missing_username');
-    if (!USERNAME_RE.test(username)) return bad(res, 400, 'invalid_username', { username });
+
+    if (!isPlainObject(body)) {
+      return bad(res, 400, 'invalid_body');
+    }
+
+    const username =
+      typeof body.username === 'string'
+        ? body.username
+        : '';
+
+    if (!username) {
+      return bad(res, 400, 'missing_username');
+    }
+
+    if (!USERNAME_RE.test(username)) {
+      return bad(res, 400, 'invalid_username', { username });
+    }
+
     const game = body.game;
-    if (typeof game !== 'string' || !GAMES.includes(game)) return bad(res, 400, 'unsupported_game', { username });
-    if (!isPlainObject(body.data)) return bad(res, 400, 'invalid_data', { username });
+
+    if (typeof game !== 'string' || !GAMES.includes(game)) {
+      return bad(res, 400, 'unsupported_game', { username });
+    }
+
+    if (!isPlainObject(body.data)) {
+      return bad(res, 400, 'invalid_data', { username });
+    }
 
     const data = {};
+
     for (const k of DATA_KEYS[game]) {
       const v = sanitizeNumber(body.data[k]);
-      if (v !== null) data[k] = v;
+
+      if (v !== null) {
+        data[k] = v;
+      }
     }
 
     const prev = accounts.get(username);
 
-    // read status: ưu tiên loader gửi lên; nếu không có thì suy ra từ data
-    const newRead = { ...((prev && prev.game === game && prev.read) || {}) };
+    const newRead = {
+      ...((prev && prev.game === game && prev.read) || {}),
+    };
+
     if (isPlainObject(body.readStatus)) {
       for (const k of READ_KEYS[game]) {
-        if (typeof body.readStatus[k] === 'boolean') newRead[k] = body.readStatus[k];
+        if (typeof body.readStatus[k] === 'boolean') {
+          newRead[k] = body.readStatus[k];
+        }
       }
     }
+
     for (const k of DATA_KEYS[game]) {
-      if (newRead[k] === undefined) newRead[k] = data[k] !== undefined;
+      if (newRead[k] === undefined) {
+        newRead[k] = data[k] !== undefined;
+      }
     }
 
-    const jobId = typeof body.jobId === 'string' ? body.jobId.slice(0, 100) : '';
-    const ratePerHour = computeFarmRate(username, game, jobId, data, now);
+    const jobId =
+      typeof body.jobId === 'string'
+        ? body.jobId.slice(0, 100)
+        : '';
 
-    const graceMs = clampInt(body.hopGraceMs, 0, cfg.hopGraceMs, 0);
-    const loaderVersion = typeof body.loaderVersion === 'string' ? body.loaderVersion.slice(0, 20) : '';
+    const ratePerHour = computeFarmRate(
+      username,
+      game,
+      jobId,
+      data,
+      now
+    );
+
+    const graceMs = clampInt(
+      body.hopGraceMs,
+      0,
+      cfg.hopGraceMs,
+      0
+    );
+
+    const loaderVersion =
+      typeof body.loaderVersion === 'string'
+        ? body.loaderVersion.slice(0, 20)
+        : '';
+
     const acc = {
       username,
       game,
@@ -879,7 +1302,11 @@ function createTracker(overrides = {}) {
     };
 
     applyReadStatus(acc, newRead);
-    applyLoaderVersion(prev ? prev.loaderVersion : '', loaderVersion);
+    applyLoaderVersion(
+      prev ? prev.loaderVersion : '',
+      loaderVersion
+    );
+
     accounts.set(username, acc);
     dirty.set(username, acc);
 
@@ -888,138 +1315,313 @@ function createTracker(overrides = {}) {
     diag.lastIngestByGame[game] = now;
 
     if (!prev || prev.status !== 'online') {
-      pushEvent({ type: 'online', username, game });
+      pushEvent({
+        type: 'online',
+        username,
+        game,
+      });
     }
 
     scheduleSave();
-    res.json({ ok: true, serverTime: now, version: VERSION });
+
+    res.json({
+      ok: true,
+      serverTime: now,
+      version: VERSION,
+    });
   });
+
+  // ---------- API: hop ----------
 
   app.post('/api/hop', (req, res) => {
     const body = req.body;
-    if (!isPlainObject(body)) return bad(res, 400, 'invalid_body');
-    const username = typeof body.username === 'string' ? body.username : '';
-    if (!USERNAME_RE.test(username)) return bad(res, 400, 'invalid_username', { username });
-    if (!GAMES.includes(body.game)) return bad(res, 400, 'unsupported_game', { username });
+
+    if (!isPlainObject(body)) {
+      return bad(res, 400, 'invalid_body');
+    }
+
+    const username =
+      typeof body.username === 'string'
+        ? body.username
+        : '';
+
+    if (!USERNAME_RE.test(username)) {
+      return bad(res, 400, 'invalid_username', { username });
+    }
+
+    if (!GAMES.includes(body.game)) {
+      return bad(res, 400, 'unsupported_game', { username });
+    }
+
     const a = accounts.get(username);
-    if (!a || a.game !== body.game) return bad(res, 404, 'account_not_found', { username });
-    const hopGrace = clampInt(body.hopGraceMs, 0, cfg.hopGraceMs, cfg.hopGraceMs);
+
+    if (!a || a.game !== body.game) {
+      return bad(res, 404, 'account_not_found', { username });
+    }
+
+    const hopGrace = clampInt(
+      body.hopGraceMs,
+      0,
+      cfg.hopGraceMs,
+      cfg.hopGraceMs
+    );
+
     a.graceUntil = Date.now() + hopGrace;
+
     diag.hopCount++;
+
     dirty.set(a.username, a);
     scheduleSave();
-    res.json({ ok: true, graceMs: hopGrace });
+
+    res.json({
+      ok: true,
+      graceMs: hopGrace,
+    });
   });
+
+  // ---------- API: drop ----------
 
   app.post('/api/drop', async (req, res) => {
     const d = req.body;
     const now = Date.now();
-    if (!isPlainObject(d)) return bad(res, 400, 'invalid_body');
-    const id = typeof d.uniqueId === 'string' ? d.uniqueId : '';
-    if (!id || id.length < 3 || id.length > 200) return bad(res, 400, 'invalid_drop_id');
-    if (typeof d.username !== 'string' || !USERNAME_RE.test(d.username)) {
-      return bad(res, 400, 'invalid_username', { username: d.username });
+
+    if (!isPlainObject(d)) {
+      return bad(res, 400, 'invalid_body');
     }
-    if (!GAMES.includes(d.game)) return bad(res, 400, 'unsupported_game', { username: d.username });
-    if (d.game === 'ps99' && !(typeof d.petName === 'string' && d.petName.trim())) {
-      return bad(res, 400, 'invalid_drop_content', { username: d.username });
+
+    const id =
+      typeof d.uniqueId === 'string'
+        ? d.uniqueId
+        : '';
+
+    if (!id || id.length < 3 || id.length > 200) {
+      return bad(res, 400, 'invalid_drop_id');
     }
-    if (d.game === 'bloxfruits' && !(typeof d.fruitName === 'string' && d.fruitName.trim())) {
-      return bad(res, 400, 'invalid_drop_content', { username: d.username });
+
+    if (
+      typeof d.username !== 'string' ||
+      !USERNAME_RE.test(d.username)
+    ) {
+      return bad(res, 400, 'invalid_username', {
+        username: d.username,
+      });
+    }
+
+    if (!GAMES.includes(d.game)) {
+      return bad(res, 400, 'unsupported_game', {
+        username: d.username,
+      });
+    }
+
+    if (
+      d.game === 'ps99' &&
+      !(typeof d.petName === 'string' && d.petName.trim())
+    ) {
+      return bad(res, 400, 'invalid_drop_content', {
+        username: d.username,
+      });
+    }
+
+    if (
+      d.game === 'bloxfruits' &&
+      !(typeof d.fruitName === 'string' && d.fruitName.trim())
+    ) {
+      return bad(res, 400, 'invalid_drop_content', {
+        username: d.username,
+      });
     }
 
     const exp = seen.get(id);
+
     if (exp && exp > now) {
       diag.dedupedDrops++;
       scheduleSave();
-      return res.json({ ok: true, deduped: true });
+
+      return res.json({
+        ok: true,
+        deduped: true,
+      });
     }
-    if (inflight.has(id)) return bad(res, 409, 'drop_in_progress');
+
+    if (inflight.has(id)) {
+      return bad(res, 409, 'drop_in_progress');
+    }
 
     inflight.add(id);
+
     try {
       const drop = normalizeDrop(d);
       const embed = await buildDropEmbed(drop, now);
+
       seen.set(id, now + cfg.seenTtlMs);
+
       if (seen.size > cfg.seenMax) {
         const overflow = seen.size - cfg.seenMax;
         let i = 0;
+
         for (const k of seen.keys()) {
           seen.delete(k);
+
           if (++i >= overflow) break;
         }
       }
+
       diag.dropAccepted++;
+
       pushEvent({
         type: 'drop',
         username: drop.username,
         game: drop.game,
-        detail: drop.game === 'ps99' ? drop.petName : drop.fruitName,
+        detail:
+          drop.game === 'ps99'
+            ? drop.petName
+            : drop.fruitName,
         tier: drop.game === 'ps99' ? drop.tier : '',
       });
+
       notify(embed);
       broadcast({ type: 'drop', drop });
+
       scheduleSave();
+
       res.json({ ok: true });
     } catch (e) {
-      console.error('[drop] failed:', e && e.name ? e.name : 'error');
-      if (!res.headersSent) res.status(500).json({ error: 'server_error' });
+      console.error(
+        '[drop] failed:',
+        e && e.name ? e.name : 'error'
+      );
+
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'server_error' });
+      }
     } finally {
       inflight.delete(id);
     }
   });
 
+  // ---------- API: delete account ----------
+
   app.delete('/api/accounts/:name', (req, res) => {
     const name = req.params.name;
-    if (!USERNAME_RE.test(name)) return bad(res, 400, 'invalid_username');
+
+    if (!USERNAME_RE.test(name)) {
+      return bad(res, 400, 'invalid_username');
+    }
+
     const a = accounts.get(name);
-    if (!a) return bad(res, 404, 'account_not_found');
-    if (a.status !== 'disconnect') return bad(res, 409, 'account_online');
+
+    if (!a) {
+      return bad(res, 404, 'account_not_found');
+    }
+
+    if (a.status !== 'disconnect') {
+      return bad(res, 409, 'account_online');
+    }
+
     accounts.delete(name);
     removeAccountStats(a);
     dirty.delete(name);
     pendingDisconnect.delete(name);
-    pushEvent({ type: 'delete', username: name, game: a.game });
-    broadcast({ type: 'delete', username: name });
+
+    pushEvent({
+      type: 'delete',
+      username: name,
+      game: a.game,
+    });
+
+    broadcast({
+      type: 'delete',
+      username: name,
+    });
+
     scheduleSave();
+
     res.json({ ok: true });
   });
+
+  // ---------- API: test webhook ----------
 
   app.post('/api/test-webhook', (req, res) => {
-    if (!cfg.discordWebhook) return bad(res, 400, 'webhook_not_configured');
-    notify({ title: '✅ sean TrackStat: webhook hoạt động' });
+    if (!cfg.discordWebhook) {
+      return bad(res, 400, 'webhook_not_configured');
+    }
+
+    notify({
+      title: '✅ sean TrackStat: webhook hoạt động',
+    });
+
     res.json({ ok: true });
   });
 
+  // ---------- API: debug ----------
+
   app.get('/api/debug', (req, res) => {
-    if (!cfg.debugEnabled) return res.status(403).json({ error: 'debug_disabled' });
+    if (!cfg.debugEnabled) {
+      return res.status(403).json({
+        error: 'debug_disabled',
+      });
+    }
+
     const rt = diag.responseTime;
     const now = Date.now();
+
     let online = 0;
-    for (const a of accounts.values()) if (a.status === 'online') online++;
+
+    for (const a of accounts.values()) {
+      if (a.status === 'online') online++;
+    }
+
     const readStatus = {};
+
     for (const g of GAMES) {
       readStatus[g] = {};
-      for (const k of READ_KEYS[g]) readStatus[g][k] = { ...diag.readStatus[g][k] };
+
+      for (const k of READ_KEYS[g]) {
+        readStatus[g][k] = {
+          ...diag.readStatus[g][k],
+        };
+      }
     }
+
     res.json({
       version: VERSION,
       loaderVersion: LOADER_VERSION,
       now,
       uptimeMs: now - bootAt,
-      accounts: { total: accounts.size, online, disconnect: accounts.size - online },
+
+      accounts: {
+        total: accounts.size,
+        online,
+        disconnect: accounts.size - online,
+      },
+
       lastHeartbeatAt: diag.lastIngestAt,
-      lastHeartbeatAgoMs: diag.lastIngestAt ? now - diag.lastIngestAt : null,
+
+      lastHeartbeatAgoMs: diag.lastIngestAt
+        ? now - diag.lastIngestAt
+        : null,
+
       heartbeats: diag.heartbeats,
-      lastHeartbeatByGame: { ...diag.lastIngestByGame },
+
+      lastHeartbeatByGame: {
+        ...diag.lastIngestByGame,
+      },
+
       responseTime: {
         count: rt.count,
-        avgMs: rt.count ? Number((rt.total / rt.count).toFixed(2)) : 0,
+        avgMs: rt.count
+          ? Number((rt.total / rt.count).toFixed(2))
+          : 0,
         lastMs: Number(rt.last.toFixed(2)),
         maxMs: Number(rt.max.toFixed(2)),
       },
-      rejections: { ...diag.rejections },
+
+      rejections: {
+        ...diag.rejections,
+      },
+
       rejectionRecent: diag.rejectionRecent.slice(-20),
+
       webhook: {
         configured: !!cfg.discordWebhook,
         pending: queue.length,
@@ -1029,132 +1631,237 @@ function createTracker(overrides = {}) {
         retries: diag.webhookRetries,
         dropped: diag.webhookQueueDropped,
       },
-      dedupe: { dedupedDrops: diag.dedupedDrops, seenEntries: seen.size },
+
+      dedupe: {
+        dedupedDrops: diag.dedupedDrops,
+        seenEntries: seen.size,
+      },
+
       readStatus,
-      loaderVersions: { ...diag.loaderVersions },
-      wsClients: wss.clients.size,
+
+      loaderVersions: {
+        ...diag.loaderVersions,
+      },
+
+      wsClients: wss ? wss.clients.size : 0,
       wsConnections: diag.wsConnections,
       wsAuthFails: diag.wsAuthFails,
       rateLimitHits: diag.rateLimitHits,
       spikeFiltered: diag.spikeFiltered,
       dropAccepted: diag.dropAccepted,
       hopCount: diag.hopCount,
-      thumbnail: { ...diag.thumbnail },
-      memoryMb: Number((process.memoryUsage().rss / 1048576).toFixed(1)),
+
+      thumbnail: {
+        ...diag.thumbnail,
+      },
+
+      memoryMb: Number(
+        (process.memoryUsage().rss / 1048576).toFixed(1)
+      ),
     });
   });
 
-  app.use('/api', (req, res) => res.status(404).json({ error: 'not_found' }));
+  // ---------- API 404 ----------
 
-  // static dashboard (không dùng CDN, mọi asset nằm trong ./public)
-  const publicDir = path.join(__dirname, 'public');
-  app.use(
-    express.static(publicDir, {
-      index: false,
-      etag: true,
-      maxAge: 300000,
-      setHeaders: (res) => res.setHeader('X-Content-Type-Options', 'nosniff'),
-    })
-  );
-  app.get('/', (req, res) => {
-    res.setHeader('Cache-Control', 'no-cache');
-    res.sendFile(path.join(publicDir, 'index.html'));
+  app.use('/api', (req, res) => {
+    res.status(404).json({
+      error: 'not_found',
+    });
   });
 
-  // JSON body errors + lỗi cuối (không log nội dung body)
+  // ==========================================
+  // STATIC DASHBOARD — FRONTEND Ở THƯ MỤC GỐC
+  // ==========================================
+
+  const frontendDir = __dirname;
+
+  // Chỉ cho phép truy cập các file giao diện.
+  // Không public toàn bộ thư mục gốc để tránh lộ file server,
+  // loader, package, snapshot hoặc file cấu hình.
+  const frontendFiles = {
+    '/app.js': 'app.js',
+    '/chart.js': 'chart.js',
+    '/i18n.js': 'i18n.js',
+    '/reconnect.js': 'reconnect.js',
+    '/styles.css': 'styles.css',
+    '/favicon.svg': 'favicon.svg',
+  };
+
+  // Trang dashboard chính.
+  app.get('/', (req, res, next) => {
+    res.setHeader('Cache-Control', 'no-cache');
+
+    res.sendFile(
+      path.join(frontendDir, 'index.html'),
+      (err) => {
+        if (err) next(err);
+      }
+    );
+  });
+
+  // Các tài nguyên frontend được cho phép.
+  for (const [route, filename] of Object.entries(frontendFiles)) {
+    app.get(route, (req, res, next) => {
+      res.sendFile(
+        path.join(frontendDir, filename),
+        (err) => {
+          if (err) next(err);
+        }
+      );
+    });
+  }
+
+  // ---------- 404 cho các đường dẫn khác ----------
+
+  app.use((req, res) => {
+    res.status(404).json({
+      error: 'not_found',
+    });
+  });
+
+  // ---------- HTTP error handler ----------
+
   app.use((err, req, res, next) => {
     if (!err) return next();
+
     if (err.type === 'entity.too.large') {
       recordReject('payload_too_large');
-      return res.status(413).json({ error: 'payload_too_large' });
+
+      return res.status(413).json({
+        error: 'payload_too_large',
+      });
     }
-    if (err.type === 'entity.parse.failed' || err instanceof SyntaxError) {
+
+    if (
+      err.type === 'entity.parse.failed' ||
+      err instanceof SyntaxError
+    ) {
       recordReject('invalid_json');
-      return res.status(400).json({ error: 'invalid_json' });
+
+      return res.status(400).json({
+        error: 'invalid_json',
+      });
     }
-    console.error('[http] error:', err.name || 'error');
-    if (!res.headersSent) res.status(500).json({ error: 'server_error' });
+
+    // Ghi thông tin lỗi để tìm nguyên nhân,
+    // không ghi request body hoặc API key.
+    console.error('[http] error:', {
+      name: err.name || 'Error',
+      code: err.code || '',
+      message: err.message || '',
+      path: req.path,
+    });
+
+    if (!res.headersSent) {
+      res.status(500).json({
+        error: 'server_error',
+      });
+    }
   });
 
   // ---------- WebSocket ----------
+
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ noServer: true, maxPayload: 1024 });
+
+  wss = new WebSocketServer({
+    noServer: true,
+    maxPayload: 1024,
+  });
 
   server.on('upgrade', (req, socket, head) => {
     const pathname = (req.url || '/').split('?')[0];
+
     if (pathname !== '/' && pathname !== '/ws') {
       socket.destroy();
       return;
     }
-    wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
+
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      wss.emit('connection', ws, req);
+    });
   });
-
-  function sendJson(ws, obj) {
-    if (ws.readyState !== 1) return;
-    if (ws.bufferedAmount > 1000000) return; // client quá chậm: bỏ qua, update kế tiếp sẽ bù
-    try {
-      ws.send(JSON.stringify({ ...obj, now: Date.now() }));
-    } catch {}
-  }
-
-  function broadcast(obj) {
-    for (const ws of wss.clients) {
-      if (ws.authed) sendJson(ws, obj);
-    }
-  }
 
   wss.on('connection', (ws) => {
     diag.wsConnections++;
+
     ws.authed = false;
     ws.isAlive = true;
+
     ws.on('pong', () => {
       ws.isAlive = true;
     });
+
     ws.on('error', () => {});
+
     let fails = 0;
+
     ws.on('message', (raw) => {
       if (ws.authed) return;
+
       let m;
+
       try {
         m = JSON.parse(String(raw));
       } catch {
         return;
       }
+
       if (m && m.type === 'auth' && safeEqual(m.key, cfg.viewKey)) {
         ws.authed = true;
         sendJson(ws, buildSnapshot());
       } else {
         diag.wsAuthFails++;
         fails++;
+
         if (fails >= 3) {
-          try { ws.close(1008, 'Unauthorized'); } catch {}
+          try {
+            ws.close(1008, 'Unauthorized');
+          } catch {}
         }
       }
     });
+
     const authTimer = setTimeout(() => {
       if (!ws.authed) {
-        try { ws.close(1008, 'Unauthorized'); } catch {}
+        try {
+          ws.close(1008, 'Unauthorized');
+        } catch {}
       }
     }, 5000);
-    ws.on('close', () => clearTimeout(authTimer));
+
+    ws.on('close', () => {
+      clearTimeout(authTimer);
+    });
   });
 
   wsPingTimer = setInterval(() => {
     for (const ws of wss.clients) {
       if (ws.isAlive === false) {
-        try { ws.terminate(); } catch {}
+        try {
+          ws.terminate();
+        } catch {}
+
         continue;
       }
+
       ws.isAlive = false;
-      try { ws.ping(); } catch {}
+
+      try {
+        ws.ping();
+      } catch {}
     }
   }, 30000);
-  if (wsPingTimer.unref) wsPingTimer.unref();
+
+  if (wsPingTimer.unref) {
+    wsPingTimer.unref();
+  }
 
   // ---------- periodic loops ----------
+
   const tCheck = setInterval(() => {
     const now = Date.now();
     const lost = [];
+
     for (const a of accounts.values()) {
       if (
         a.status === 'online' &&
@@ -1163,68 +1870,130 @@ function createTracker(overrides = {}) {
       ) {
         a.status = 'disconnect';
         a.ratePerHour = {};
+
         samples.delete(a.username);
         dirty.set(a.username, a);
         lost.push(a.username);
+
         pendingDisconnect.set(a.username, a);
-        pushEvent({ type: 'disconnect', username: a.username, game: a.game });
+
+        pushEvent({
+          type: 'disconnect',
+          username: a.username,
+          game: a.game,
+        });
       }
     }
+
     if (!lost.length) return;
-    broadcast({ type: 'disconnect', names: lost });
+
+    broadcast({
+      type: 'disconnect',
+      names: lost,
+    });
+
     scheduleDisconnectFlush();
     scheduleSave();
   }, cfg.checkIntervalMs);
 
   const tBroadcast = setInterval(() => {
     if (!dirty.size) return;
+
     const list = [...dirty.values()];
+
     dirty.clear();
-    broadcast({ type: 'updates', accounts: list });
+
+    broadcast({
+      type: 'updates',
+      accounts: list,
+    });
   }, cfg.broadcastMs);
 
   const tHistory = setInterval(() => {
     const sum = (game, key) => {
       let total = 0;
+
       for (const a of accounts.values()) {
-        if (a.game === game && a.status === 'online') total += (a.ratePerHour && a.ratePerHour[key]) || 0;
+        if (a.game === game && a.status === 'online') {
+          total += (a.ratePerHour && a.ratePerHour[key]) || 0;
+        }
       }
+
       return total;
     };
-    const point = { t: Date.now(), bf: sum('bloxfruits', 'beli'), ps99: sum('ps99', 'gems') };
+
+    const point = {
+      t: Date.now(),
+      bf: sum('bloxfruits', 'beli'),
+      ps99: sum('ps99', 'gems'),
+    };
+
     history.push(point);
-    if (history.length > cfg.historyPoints) history.splice(0, history.length - cfg.historyPoints);
-    broadcast({ type: 'history', point });
+
+    if (history.length > cfg.historyPoints) {
+      history.splice(0, history.length - cfg.historyPoints);
+    }
+
+    broadcast({
+      type: 'history',
+      point,
+    });
   }, cfg.historyIntervalMs);
 
   const tClean = setInterval(() => {
     const now = Date.now();
-    for (const [k, exp] of seen) if (exp <= now) seen.delete(k);
+
+    for (const [k, exp] of seen) {
+      if (exp <= now) seen.delete(k);
+    }
+
     if (seen.size > cfg.seenMax) {
       const overflow = seen.size - cfg.seenMax;
       let i = 0;
+
       for (const k of seen.keys()) {
         seen.delete(k);
+
         if (++i >= overflow) break;
       }
     }
-    for (const [id, c] of thumbCache) if (c.exp <= now) thumbCache.delete(id);
+
+    for (const [id, c] of thumbCache) {
+      if (c.exp <= now) thumbCache.delete(id);
+    }
   }, 60000);
-  if (tClean.unref) tClean.unref();
 
-  timers.push(tCheck, tBroadcast, tHistory, tClean);
+  if (tClean.unref) {
+    tClean.unref();
+  }
 
+  timers.push(
+    tCheck,
+    tBroadcast,
+    tHistory,
+    tClean
+  );
+
+  // Load snapshot sau khi khởi tạo các thành phần cần thiết.
   loadSnapshot();
 
   // ---------- lifecycle ----------
+
   function listen(port = cfg.port) {
     return new Promise((resolve, reject) => {
       const onError = (e) => reject(e);
+
       server.once('error', onError);
+
       server.listen(port, '0.0.0.0', () => {
         server.removeListener('error', onError);
+
         const addr = server.address();
-        resolve({ port: addr.port, url: `http://127.0.0.1:${addr.port}` });
+
+        resolve({
+          port: addr.port,
+          url: `http://127.0.0.1:${addr.port}`,
+        });
       });
     });
   }
@@ -1233,14 +2002,23 @@ function createTracker(overrides = {}) {
 
   async function stop() {
     if (stopped) return;
+
     stopped = true;
-    for (const t of timers) clearInterval(t);
+
+    for (const t of timers) {
+      clearInterval(t);
+    }
+
     clearInterval(wsPingTimer);
     clearTimeout(flushTimer);
     clearTimeout(saveTimer);
+
     for (const ws of wss.clients) {
-      try { ws.terminate(); } catch {}
+      try {
+        ws.terminate();
+      } catch {}
     }
+
     await new Promise((resolve) => {
       try {
         wss.close(() => resolve());
@@ -1248,10 +2026,15 @@ function createTracker(overrides = {}) {
         resolve();
       }
     });
+
     await new Promise((resolve) => {
       server.close(() => resolve());
-      if (server.closeAllConnections) server.closeAllConnections();
+
+      if (server.closeAllConnections) {
+        server.closeAllConnections();
+      }
     });
+
     saveSnapshotSync();
   }
 
@@ -1261,7 +2044,17 @@ function createTracker(overrides = {}) {
     wss,
     cfg,
     diag,
-    state: { accounts, samples, seen, queue, history, events, dirty },
+
+    state: {
+      accounts,
+      samples,
+      seen,
+      queue,
+      history,
+      events,
+      dirty,
+    },
+
     listen,
     stop,
     buildSnapshot,
@@ -1269,26 +2062,52 @@ function createTracker(overrides = {}) {
   };
 }
 
+// ---------- startup ----------
+
 if (require.main === module) {
   require('dotenv').config();
+
   const cfg = loadConfig();
-  if (!cfg.ingestKey || !cfg.viewKey || cfg.ingestKey === cfg.viewKey) {
-    console.error('Thiếu INGEST_KEY / VIEW_KEY trong .env (hai key phải khác nhau).');
+
+  if (
+    !cfg.ingestKey ||
+    !cfg.viewKey ||
+    cfg.ingestKey === cfg.viewKey
+  ) {
+    console.error(
+      'Thiếu INGEST_KEY / VIEW_KEY trong .env (hai key phải khác nhau).'
+    );
+
     process.exit(1);
   }
-  if (cfg.ingestKey.length < 16 || cfg.viewKey.length < 16) {
-    console.warn('[security] Nên dùng key dài từ 16 ký tự trở lên.');
+
+  if (
+    cfg.ingestKey.length < 16 ||
+    cfg.viewKey.length < 16
+  ) {
+    console.warn(
+      '[security] Nên dùng key dài từ 16 ký tự trở lên.'
+    );
   }
+
   const tracker = createTracker(cfg);
+
   tracker
     .listen()
     .then(({ port }) => {
-      console.log(`sean TrackStat v${VERSION} chạy ở cổng ${port}`);
+      console.log(
+        `sean TrackStat v${VERSION} chạy ở cổng ${port}`
+      );
     })
     .catch((e) => {
-      console.error('Không khởi động được server:', e.code || e.message);
+      console.error(
+        'Không khởi động được server:',
+        e.code || e.message
+      );
+
       process.exit(1);
     });
+
   for (const sig of ['SIGINT', 'SIGTERM']) {
     process.on(sig, () => {
       tracker
@@ -1299,4 +2118,11 @@ if (require.main === module) {
   }
 }
 
-module.exports = { createTracker, loadConfig, VERSION, LOADER_VERSION, GAMES, safeEqual };
+module.exports = {
+  createTracker,
+  loadConfig,
+  VERSION,
+  LOADER_VERSION,
+  GAMES,
+  safeEqual,
+};
